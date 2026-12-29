@@ -1,0 +1,196 @@
+# Codemagic CI workflow for Xiaomi Pad 6S Pro 12GB (sheng) - UniXNU v1.1.2
+# Clean single-boot macOS 27.3 (26C5035r), 16K/4K hybrid, NativeMetal, 210 GiB default Data.
+# Builds only boot-12gb.img + installation-seed (skips 16 GiB userdata-root.img already built locally).
+
+workflows:
+  sheng-v112-12gb:
+    name: sheng v1.1.2 macOS 27.3 16k (12GB single-boot)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 26.6
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_IPSW_JOBS: "16"
+        UNIXNU_UNIQUE_CHIP_ID: "00000001"
+        UNIXNU_LAB_PASSWORD: "password"
+    scripts:
+      - name: Check out companion sources at v1.1.2 pins
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          git submodule update --init --recursive
+          DEPS="$HOME/unixnu-deps"
+          rm -rf "$DEPS"
+          mkdir -p "$DEPS"
+
+          python3 - configs/companion-pins.toml > /tmp/pins.sh <<'PY'
+          import re, shlex, sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          pins = {}
+          try:
+              import tomllib
+              data = tomllib.loads(text)
+              for key in ('unixnu', 'nativemetal', 'uefi'):
+                  pins[key] = data['companion'][key]['commit']
+          except ModuleNotFoundError:
+              sec = None
+              for raw in text.splitlines():
+                  line = raw.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                  if m:
+                      sec = m.group(1)
+                      continue
+                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                  if sec and m:
+                      pins[sec] = m.group(1)
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins.get(key, '')
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          cat /tmp/pins.sh
+          . /tmp/pins.sh
+
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git "$DEPS/UniXNU"
+          git -C "$DEPS/UniXNU" checkout "$PIN_UNIXNU"
+          git -C "$DEPS/UniXNU" submodule update --init --recursive
+
+          git clone --filter=blob:none https://github.com/UniXNU/NativeMetal.git "$DEPS/NativeMetal"
+          git -C "$DEPS/NativeMetal" checkout "$PIN_NATIVEMETAL"
+
+          git clone --filter=blob:none https://github.com/UniXNU/uefi-sheng.git "$DEPS/uefi-sheng"
+          git -C "$DEPS/uefi-sheng" checkout "$PIN_UEFI"
+
+      - name: Select Xcode and install build tools
+        script: |
+          set -euo pipefail
+          DEPS="$HOME/unixnu-deps"
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode-26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode-26.6.app/Contents/Developer"
+          elif [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode[-_]26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; ls -la /Applications >&2; exit 1; }
+          export DEVELOPER_DIR="$XCODE_DEV"
+          rm -f /tmp/unixnu-env.sh
+          printf 'export DEVELOPER_DIR=%q\n' "$XCODE_DEV" >> /tmp/unixnu-env.sh
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14
+
+          # Fetch prebuilt macOS arm64 ipsw binary (Homebrew cask fails on Codemagic image)
+          IPSW_VERSION="3.1.764"
+          mkdir -p "$HOME/.local/bin" /tmp/ipsw-dl
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VERSION}/ipsw_${IPSW_VERSION}_macOS_arm64.tar.gz" \
+            -o /tmp/ipsw.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-dl
+          IPSW_BIN="$(find /tmp/ipsw-dl -type f -name ipsw | head -n 1)"
+          [ -n "$IPSW_BIN" ] || { echo "ipsw binary not found" >&2; exit 1; }
+          install -m 0755 "$IPSW_BIN" "$HOME/.local/bin/ipsw"
+          ipsw version
+
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          PY314_PREFIX=$(brew --prefix python@3.14)
+          TOOLCHAIN_DIR="$DEPS/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          NEW_PATH="$PY314_PREFIX/libexec/bin:$PY314_PREFIX/bin:$BISON_PREFIX/bin:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"
+          export PATH="$NEW_PATH"
+          printf 'export PATH=%q\n' "$NEW_PATH" >> /tmp/unixnu-env.sh
+          printf 'export CLANG_BIN=%q\n' "$TOOLCHAIN_DIR/" >> /tmp/unixnu-env.sh
+          printf 'export NATIVE_METAL_DIR=%q\n' "$DEPS/NativeMetal" >> /tmp/unixnu-env.sh
+          printf 'export UNIXNU_NATIVEMETAL_DIR=%q\n' "$DEPS/NativeMetal" >> /tmp/unixnu-env.sh
+
+          RUST_CHANNEL="stable"
+          TC_FILE="$DEPS/NativeMetal/rust-toolchain.toml"
+          if [ -f "$TC_FILE" ]; then
+            PARSED=$(python3 - "$TC_FILE" <<'PY'
+          import tomllib, sys
+          from pathlib import Path
+          tc = tomllib.loads(Path(sys.argv[1]).read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          curl -fsSL --retry 3 --retry-delay 5 https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_CHANNEL" --component rust-src
+          cargo --version
+          rustc --version
+          rustup component list --installed | grep -q '^rust-src' || { echo "rust-src missing" >&2; exit 1; }
+
+          # Fail fast if any required tool is missing
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd python3 cargo rustc; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+          python3 --version
+
+      - name: Build and package boot-12gb.img (v1.1.2)
+        script: |
+          set -euo pipefail
+          source /tmp/unixnu-env.sh
+          DEPS="$HOME/unixnu-deps"
+          cd "$CM_BUILD_DIR"
+          ./scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --init-data \
+            --unixnu "$DEPS/UniXNU" \
+            --uefi "$DEPS/uefi-sheng"
+
+      - name: Stage artifacts
+        script: |
+          set -euo pipefail
+          source /tmp/unixnu-env.sh
+          WORK_DIR="$HOME/unixnu-deps/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          OUT="$CM_BUILD_DIR/artifacts"
+          mkdir -p "$OUT/installation-seed-macos-16k"
+          cp "$WORK_DIR/boot/boot-12gb.img" "$OUT/"
+          cp "$WORK_DIR/payload/payload.img" "$OUT/"
+          cp "$WORK_DIR/kernel/kernel.macho" "$OUT/"
+          cp "$WORK_DIR/package.manifest.json" "$OUT/"
+          if [ -f "$WORK_DIR/runtime/data.dbr" ]; then
+            cp "$WORK_DIR/runtime/data.dbr" "$OUT/installation-seed-macos-16k/"
+          fi
+          if [ -f "$WORK_DIR/runtime/inputs.json" ]; then
+            cp "$WORK_DIR/runtime/inputs.json" "$OUT/installation-seed-macos-16k/"
+          fi
+          (cd "$OUT" && shasum -a 256 boot-12gb.img payload.img kernel.macho package.manifest.json installation-seed-macos-16k/* > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+          ls -lh "$OUT" "$OUT/installation-seed-macos-16k"
+    artifacts:
+      - artifacts/**
