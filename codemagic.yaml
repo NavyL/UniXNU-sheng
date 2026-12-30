@@ -9,12 +9,45 @@ workflows:
     max_build_duration: 120
     environment:
       xcode: 26.6
+      groups:
+        - unixnu_secrets
       vars:
         HOMEBREW_NO_AUTO_UPDATE: "1"
         UNIXNU_IPSW_JOBS: "16"
-        UNIXNU_UNIQUE_CHIP_ID: "00000001"
-        UNIXNU_LAB_PASSWORD: "password"
     scripts:
+      - name: Validate private build inputs (fail fast)
+        script: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          user = os.environ.get('UNIXNU_LAB_USER', '')
+          pw = os.environ.get('UNIXNU_LAB_PASSWORD', '')
+          seed = os.environ.get('UNIXNU_UNIQUE_CHIP_ID', '')
+
+          errors = []
+          reserved = {'root', 'admin', 'administrator', 'nobody', 'daemon', 'wheel', 'staff', 'guest', 'system'}
+          if not user:
+              errors.append('UNIXNU_LAB_USER is empty (set it in Codemagic group unixnu_secrets)')
+          elif not re.fullmatch(r'[a-z][a-z0-9_-]{0,30}', user) or user in reserved:
+              errors.append('UNIXNU_LAB_USER must be lowercase ASCII [a-z][a-z0-9_-]{0,30} and not a reserved name')
+
+          if not pw:
+              errors.append('UNIXNU_LAB_PASSWORD is empty (set it in Codemagic group unixnu_secrets)')
+          elif len(pw.encode('utf-8')) > 127 or '\x00' in pw or '\n' in pw or '\r' in pw:
+              errors.append('UNIXNU_LAB_PASSWORD must be 1..127 UTF-8 bytes without NUL/newlines')
+
+          if not re.fullmatch(r'[0-9a-fA-F]{8}', seed):
+              errors.append('UNIXNU_UNIQUE_CHIP_ID must be exactly 8 hex digits (e.g. a1b2c3d4)')
+
+          if errors:
+              for e in errors:
+                  print(f'ERROR: {e}', file=sys.stderr)
+              sys.exit(1)
+
+          print(f'Validated unixnu_secrets OK (user_len={len(user)}, pass_bytes={len(pw.encode("utf-8"))}, seed_hex=8, custom_seed={seed.lower() != "00000001"})')
+          PY
+
       - name: Check out companion sources at v1.1.2 pins
         script: |
           set -euo pipefail
